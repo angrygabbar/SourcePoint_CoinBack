@@ -14,7 +14,11 @@ for container in sourcepoint_app sourcepoint_db_dev sourcepoint_coinback_api sou
   fi
   state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}unconfigured{{end}}' "$container")"
   if [[ "$container" == sourcepoint_coinback_scanner ]]; then
-    [[ "$state" == "running|unconfigured" || "$state" == "running|healthy" ]] || { echo "$container is not running (state: $state)." >&2; exit 1; }
+    [[ "${state%%|*}" == "running" ]] || { echo "$container is not running (state: $state)." >&2; exit 1; }
+    docker exec "$container" python -c 'import pathlib,sys; sys.exit(0 if b"app.scheduler" in pathlib.Path("/proc/1/cmdline").read_bytes() else 1)' || {
+      echo "The existing CoinBack scanner process is not running; refusing deployment." >&2
+      exit 1
+    }
   else
     [[ "$state" == "running|healthy" ]] || { echo "$container is not healthy (state: $state)." >&2; exit 1; }
   fi

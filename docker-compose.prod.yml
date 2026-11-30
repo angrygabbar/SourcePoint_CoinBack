@@ -62,6 +62,12 @@ services:
         required: true
     environment: *backend-env
     command: ["python", "-m", "app.scheduler"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib,sys; sys.exit(0 if b'app.scheduler' in pathlib.Path('/proc/1/cmdline').read_bytes() else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
       coinback-api:
         condition: service_healthy

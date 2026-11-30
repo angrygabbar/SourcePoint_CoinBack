@@ -117,8 +117,9 @@ jobs:
           for attempt in $(seq 1 48); do
             api_state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}unconfigured{{end}}' sourcepoint_coinback_api)"
             frontend_state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}unconfigured{{end}}' sourcepoint_coinback_frontend)"
-            scanner_state="$(docker inspect -f '{{.State.Status}}' sourcepoint_coinback_scanner)"
-            if [[ "$api_state" == "running|healthy" && "$frontend_state" == "running|healthy" && "$scanner_state" == "running" ]]; then ready=1; break; fi
+            scanner_state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}unconfigured{{end}}' sourcepoint_coinback_scanner)"
+            if [[ "$api_state" == "running|healthy" && "$frontend_state" == "running|healthy" && "$scanner_state" == "running|healthy" ]]; then ready=1; break; fi
+            if (( attempt % 6 == 0 )); then echo "CoinBack readiness: API $api_state; frontend $frontend_state; scanner $scanner_state"; fi
             sleep 5
           done
           if [[ "$ready" != 1 ]]; then
