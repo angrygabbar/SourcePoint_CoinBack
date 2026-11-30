@@ -1,0 +1,31 @@
+name: Back up CoinBack production data
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sourcepoint-coinback-production
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Create encrypted CoinBack schema backup
+    runs-on: [self-hosted, coinback-deploy]
+    environment: production
+    timeout-minutes: 20
+    env:
+      COINBACK_ENV_FILE: /Users/gaurav/Developer/SourcePoint_CoinBack/.env.production
+    steps:
+      - name: Check out backup scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Check database and create encrypted archive
+        shell: bash
+        env:
+          PATH: /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+        run: |
+          set -Eeuo pipefail
+          ./scripts/assert_existing_production_stack.sh
+          ./scripts/create_protected_backup.sh

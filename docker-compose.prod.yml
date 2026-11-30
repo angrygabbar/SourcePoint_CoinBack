@@ -1,0 +1,95 @@
+name: source-point
+
+x-backend-env: &backend-env
+  DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+  COINBACK_SSO_SECRET: ${COINBACK_SSO_SECRET:?COINBACK_SSO_SECRET is required}
+  SECRET_KEY: ${SECRET_KEY:-coinback-sourcepoint-module-secret-disabled}
+  APP_ENV: production
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  COOKIE_SECURE: ${COOKIE_SECURE:-true}
+  DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Asia/Kolkata}
+  CURRENCY: ${CURRENCY:-INR}
+  SCANNER_ENABLED: ${SCANNER_ENABLED:-true}
+  DEFAULT_SCAN_INTERVAL_MINUTES: ${DEFAULT_SCAN_INTERVAL_MINUTES:-15}
+  PRODUCT_PAGE_FETCH_ENABLED: ${PRODUCT_PAGE_FETCH_ENABLED:-false}
+  PRODUCT_PAGE_PERMISSION_CONFIRMED: ${PRODUCT_PAGE_PERMISSION_CONFIRMED:-false}
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 20m
+    max-file: "5"
+
+services:
+  coinback-migrate:
+    image: ${COINBACK_BACKEND_IMAGE:?COINBACK_BACKEND_IMAGE is required}
+    env_file:
+      - path: ${COINBACK_ENV_FILE:?COINBACK_ENV_FILE is required}
+        required: true
+    environment: *backend-env
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    networks: [sourcepoint]
+    logging: *logging
+
+  coinback-api:
+    image: ${COINBACK_BACKEND_IMAGE:?COINBACK_BACKEND_IMAGE is required}
+    container_name: sourcepoint_coinback_api
+    restart: unless-stopped
+    env_file:
+      - path: ${COINBACK_ENV_FILE:?COINBACK_ENV_FILE is required}
+        required: true
+    environment: *backend-env
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--proxy-headers"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    stop_grace_period: 30s
+    networks:
+      sourcepoint:
+        aliases: [coinback-api]
+    logging: *logging
+
+  coinback-scanner:
+    image: ${COINBACK_BACKEND_IMAGE:?COINBACK_BACKEND_IMAGE is required}
+    container_name: sourcepoint_coinback_scanner
+    restart: unless-stopped
+    env_file:
+      - path: ${COINBACK_ENV_FILE:?COINBACK_ENV_FILE is required}
+        required: true
+    environment: *backend-env
+    command: ["python", "-m", "app.scheduler"]
+    depends_on:
+      coinback-api:
+        condition: service_healthy
+    stop_grace_period: 60s
+    networks:
+      sourcepoint:
+        aliases: [coinback-scanner]
+    logging: *logging
+
+  coinback-frontend:
+    image: ${COINBACK_FRONTEND_IMAGE:?COINBACK_FRONTEND_IMAGE is required}
+    container_name: sourcepoint_coinback_frontend
+    restart: unless-stopped
+    depends_on:
+      coinback-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/coinback/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      sourcepoint:
+        aliases: [coinback-frontend]
+    logging: *logging
+
+networks:
+  sourcepoint:
+    external: true
+    name: source-point_default

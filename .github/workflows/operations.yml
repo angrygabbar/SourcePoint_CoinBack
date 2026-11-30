@@ -1,0 +1,95 @@
+name: CoinBack production operations
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: Select application services to operate
+        required: true
+        type: choice
+        options: [api, frontend, scanner, all]
+      action:
+        description: Select an operation
+        required: true
+        type: choice
+        options: [status, start, stop, restart]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sourcepoint-coinback-production
+  cancel-in-progress: false
+
+jobs:
+  operate:
+    name: Operate selected CoinBack application services
+    runs-on: [self-hosted, coinback-deploy]
+    environment: production
+    timeout-minutes: 20
+    env:
+      COMPONENT: ${{ inputs.component }}
+      SERVICE_ACTION: ${{ inputs.action }}
+      COINBACK_ENV_FILE: /Users/gaurav/Developer/SourcePoint_CoinBack/.env.production
+    steps:
+      - name: Check out operations configuration
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Prepare isolated Docker configuration
+        shell: bash
+        env:
+          PATH: /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          DOCKER_CONFIG: ${{ runner.temp }}/coinback-ops-docker-config-${{ github.run_id }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$DOCKER_CONFIG/cli-plugins"
+          chmod 700 "$DOCKER_CONFIG"
+          compose_plugin="$HOME/.docker/cli-plugins/docker-compose"
+          test -x "$compose_plugin"
+          ln -s "$compose_plugin" "$DOCKER_CONFIG/cli-plugins/docker-compose"
+          printf '{}\n' > "$DOCKER_CONFIG/config.json"
+          chmod 600 "$DOCKER_CONFIG/config.json"
+      - name: Run the selected operation
+        shell: bash
+        env:
+          PATH: /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          DOCKER_CONFIG: ${{ runner.temp }}/coinback-ops-docker-config-${{ github.run_id }}
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -r "$COINBACK_ENV_FILE" ]]; then echo "CoinBack production configuration is unavailable." >&2; exit 2; fi
+          compose=(docker compose --project-name source-point --env-file "$COINBACK_ENV_FILE" -f "$GITHUB_WORKSPACE/docker-compose.prod.yml")
+          case "$COMPONENT" in
+            api) services=(coinback-api) ;;
+            frontend) services=(coinback-frontend) ;;
+            scanner) services=(coinback-scanner) ;;
+            all) services=(coinback-api coinback-scanner coinback-frontend) ;;
+            *) echo "Unsupported component." >&2; exit 2 ;;
+          esac
+          case "$SERVICE_ACTION" in
+            status) "${compose[@]}" ps "${services[@]}" ;;
+            stop) "${compose[@]}" stop "${services[@]}" ;;
+            start) "${compose[@]}" up --pull never --no-build -d "${services[@]}" ;;
+            restart) "${compose[@]}" restart "${services[@]}" ;;
+            *) echo "Unsupported operation." >&2; exit 2 ;;
+          esac
+          if [[ "$SERVICE_ACTION" != stop && "$SERVICE_ACTION" != status ]]; then
+            for service in "${services[@]}"; do
+              case "$service" in
+                coinback-api) container=sourcepoint_coinback_api; expected='running|healthy' ;;
+                coinback-frontend) container=sourcepoint_coinback_frontend; expected='running|healthy' ;;
+                coinback-scanner) container=sourcepoint_coinback_scanner; expected='running|unconfigured' ;;
+              esac
+              for attempt in $(seq 1 36); do
+                state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}unconfigured{{end}}' "$container")"
+                if [[ "$state" == "$expected" || ( "$service" == coinback-scanner && "$state" == 'running|healthy' ) ]]; then echo "$service is $state"; break; fi
+                if (( attempt == 36 )); then docker logs --tail=100 "$container" >&2 || true; echo "$service did not become ready (state: $state)." >&2; exit 1; fi
+                sleep 5
+              done
+            done
+          fi
+      - name: Remove temporary Docker configuration
+        if: always()
+        shell: bash
+        env:
+          PATH: /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          DOCKER_CONFIG: ${{ runner.temp }}/coinback-ops-docker-config-${{ github.run_id }}
+        run: rm -rf "$DOCKER_CONFIG"

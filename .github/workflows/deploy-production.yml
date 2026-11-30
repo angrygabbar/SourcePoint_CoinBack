@@ -1,0 +1,149 @@
+name: Deploy CoinBack to production
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Published image tag, such as sha-<full commit>
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sourcepoint-coinback-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Back up and deploy CoinBack on the Mac mini
+    runs-on: [self-hosted, coinback-deploy]
+    environment: production
+    timeout-minutes: 60
+    env:
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      COINBACK_ENV_FILE: /Users/gaurav/Developer/SourcePoint_CoinBack/.env.production
+    steps:
+      - name: Check out deployment scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Prepare isolated Docker configuration
+        shell: bash
+        env:
+          PATH: /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          DOCKER_CONFIG: ${{ runner.temp }}/coinback-docker-config-${{ github.run_id }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$DOCKER_CONFIG/cli-plugins"
+          chmod 700 "$DOCKER_CONFIG"
+          compose_plugin="$HOME/.docker/cli-plugins/docker-compose"
+          if [[ ! -x "$compose_plugin" ]]; then echo "Docker Compose plugin is unavailable." >&2; exit 1; fi
+          ln -s "$compose_plugin" "$DOCKER_CONFIG/cli-plugins/docker-compose"
+          printf '{}\n' > "$DOCKER_CONFIG/config.json"
+          chmod 600 "$DOCKER_CONFIG/config.json"
+      - name: Verify current production stack and record data baseline
+        shell: bash
+        env:
+          PATH: /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          DOCKER_CONFIG: ${{ runner.temp }}/coinback-docker-config-${{ github.run_id }}
+          COINBACK_COUNTS_FILE: ${{ runner.temp }}/coinback-row-counts-${{ github.run_id }}.before
+        run: |
+          set -Eeuo pipefail
+          if [[ ! "$IMAGE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then echo "Invalid image tag." >&2; exit 2; fi
+          ./scripts/assert_existing_production_stack.sh
+          ./scripts/assert_sso_alignment.py
+          export COINBACK_BACKEND_IMAGE="ghcr.io/angrygabbar/sourcepoint-coinback-backend:${IMAGE_TAG}"
+          export COINBACK_FRONTEND_IMAGE="ghcr.io/angrygabbar/sourcepoint-coinback-frontend:${IMAGE_TAG}"
+          compose=(docker compose --project-name source-point --env-file "$COINBACK_ENV_FILE" -f "$GITHUB_WORKSPACE/docker-compose.prod.yml")
+          "${compose[@]}" config --quiet
+          ./scripts/production_row_counts.py > "$COINBACK_COUNTS_FILE"
+          db_id="$(docker inspect -f '{{.Id}}' sourcepoint_db_dev)"
+          db_volume="$(docker inspect sourcepoint_db_dev | python3 -c 'import json,sys; print(next((m.get("Name","") for m in json.load(sys.stdin)[0].get("Mounts",[]) if m.get("Destination")=="/var/lib/postgresql/data"),""))')"
+          [[ "$db_volume" == source-point_postgres_data_dev ]] || { echo "Unexpected shared PostgreSQL volume." >&2; exit 1; }
+          printf 'COINBACK_COUNTS_FILE=%s\nCOINBACK_DB_ID=%s\nCOINBACK_DB_VOLUME=%s\n' "$COINBACK_COUNTS_FILE" "$db_id" "$db_volume" >> "$GITHUB_ENV"
+          printf 'Current CoinBack schema revision: %s\n' "$(./scripts/production_schema_version.sh)"
+          printf 'Captured row counts for %s existing CoinBack tables.\n' "$(wc -l < "$COINBACK_COUNTS_FILE" | tr -d ' ')"
+      - name: Stage the published ARM64 images
+        shell: bash
+        env:
+          PATH: /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          DOCKER_CONFIG: ${{ runner.temp }}/coinback-docker-config-${{ github.run_id }}
+        run: python3 -u scripts/stage_production_images.py
+      - name: Create and verify encrypted schema backup
+        shell: bash
+        env:
+          PATH: /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+        run: ./scripts/create_protected_backup.sh
+      - name: Migrate, deploy, and verify data preservation
+        shell: bash
+        env:
+          PATH: /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          DOCKER_CONFIG: ${{ runner.temp }}/coinback-docker-config-${{ github.run_id }}
+          COINBACK_COUNTS_AFTER: ${{ runner.temp }}/coinback-row-counts-${{ github.run_id }}.after
+        run: |
+          set -Eeuo pipefail
+          export COINBACK_BACKEND_IMAGE="ghcr.io/angrygabbar/sourcepoint-coinback-backend:${IMAGE_TAG}"
+          export COINBACK_FRONTEND_IMAGE="ghcr.io/angrygabbar/sourcepoint-coinback-frontend:${IMAGE_TAG}"
+          compose=(docker compose --project-name source-point --env-file "$COINBACK_ENV_FILE" -f "$GITHUB_WORKSPACE/docker-compose.prod.yml")
+          old_backend="$(docker inspect -f '{{.Config.Image}}' sourcepoint_coinback_api)"
+          old_scanner="$(docker inspect -f '{{.Config.Image}}' sourcepoint_coinback_scanner)"
+          old_frontend="$(docker inspect -f '{{.Config.Image}}' sourcepoint_coinback_frontend)"
+          [[ "$old_backend" == "$old_scanner" ]] || { echo "API and scanner currently use different images; refusing rollback setup." >&2; exit 1; }
+          deployment_started=0
+          deployment_succeeded=0
+          rollback() {
+            exit_code=$?
+            trap - EXIT
+            if [[ "$deployment_started" == 1 && "$deployment_succeeded" != 1 ]]; then
+              echo "Deployment did not complete; restoring the previous CoinBack application images." >&2
+              export COINBACK_BACKEND_IMAGE="$old_backend"
+              export COINBACK_FRONTEND_IMAGE="$old_frontend"
+              if ! "${compose[@]}" up --pull never --no-build --no-deps -d coinback-api coinback-scanner coinback-frontend; then
+                echo "Automatic application-image rollback failed. The encrypted pre-deployment schema backup is available." >&2
+              fi
+            fi
+            exit "$exit_code"
+          }
+          trap rollback EXIT
+
+          deployment_started=1
+          docker stop sourcepoint_coinback_scanner sourcepoint_coinback_api >/dev/null
+          "${compose[@]}" run --pull never --rm --no-deps coinback-migrate
+          ./scripts/production_row_counts.py > "$COINBACK_COUNTS_AFTER"
+          python3 scripts/assert_data_preserved.py "$COINBACK_COUNTS_FILE" "$COINBACK_COUNTS_AFTER"
+          "${compose[@]}" up --pull never --no-build --no-deps -d coinback-api coinback-scanner coinback-frontend
+
+          ready=0
+          for attempt in $(seq 1 48); do
+            api_state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}unconfigured{{end}}' sourcepoint_coinback_api)"
+            frontend_state="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}unconfigured{{end}}' sourcepoint_coinback_frontend)"
+            scanner_state="$(docker inspect -f '{{.State.Status}}' sourcepoint_coinback_scanner)"
+            if [[ "$api_state" == "running|healthy" && "$frontend_state" == "running|healthy" && "$scanner_state" == "running" ]]; then ready=1; break; fi
+            sleep 5
+          done
+          if [[ "$ready" != 1 ]]; then
+            docker logs --tail=120 sourcepoint_coinback_api >&2 || true
+            docker logs --tail=120 sourcepoint_coinback_scanner >&2 || true
+            docker logs --tail=120 sourcepoint_coinback_frontend >&2 || true
+            echo "CoinBack application services did not become ready." >&2
+            exit 1
+          fi
+
+          docker exec sourcepoint_app python -c 'import urllib.request; urls=("http://coinback-api:8000/ready", "http://coinback-frontend:3000/coinback/"); [urllib.request.urlopen(u, timeout=10).close() for u in urls]; print("SourcePoint gateway can reach CoinBack API and frontend.")'
+          ./scripts/assert_existing_production_stack.sh
+          ./scripts/assert_sso_alignment.py
+          test "$(docker inspect -f '{{.Id}}' sourcepoint_db_dev)" = "$COINBACK_DB_ID"
+          test "$(docker inspect sourcepoint_db_dev | python3 -c 'import json,sys; print(next((m.get("Name","") for m in json.load(sys.stdin)[0].get("Mounts",[]) if m.get("Destination")=="/var/lib/postgresql/data"),""))')" = "$COINBACK_DB_VOLUME"
+          ./scripts/production_row_counts.py > "$COINBACK_COUNTS_AFTER"
+          python3 scripts/assert_data_preserved.py "$COINBACK_COUNTS_FILE" "$COINBACK_COUNTS_AFTER"
+          python3 scripts/update_image_refs.py "$COINBACK_ENV_FILE" "$COINBACK_BACKEND_IMAGE" "$COINBACK_FRONTEND_IMAGE"
+          printf 'CoinBack is healthy on image tag %s; existing schema rows and shared database volume are preserved.\n' "$IMAGE_TAG"
+          deployment_succeeded=1
+          trap - EXIT
+      - name: Remove temporary Docker configuration
+        if: always()
+        shell: bash
+        env:
+          PATH: /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          DOCKER_CONFIG: ${{ runner.temp }}/coinback-docker-config-${{ github.run_id }}
+        run: rm -rf "$DOCKER_CONFIG"
