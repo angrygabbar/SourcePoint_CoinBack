@@ -1,5 +1,17 @@
 name: source-point
 
+x-newrelic-environment: &newrelic-environment
+  NEW_RELIC_LOG: stdout
+  NEW_RELIC_LOG_LEVEL: warning
+  NEW_RELIC_DISTRIBUTED_TRACING_ENABLED: "true"
+  NEW_RELIC_APPLICATION_LOGGING_FORWARDING_ENABLED: "false"
+
+x-newrelic-env-files: &newrelic-env-files
+  - path: ${COINBACK_ENV_FILE:?COINBACK_ENV_FILE is required}
+    required: true
+  - path: ${NEW_RELIC_APM_ENV_FILE:?Set NEW_RELIC_APM_ENV_FILE to the protected New Relic app environment file}
+    required: true
+
 x-backend-env: &backend-env
   DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
   COINBACK_SSO_SECRET: ${COINBACK_SSO_SECRET:?COINBACK_SSO_SECRET is required}
@@ -36,11 +48,11 @@ services:
     image: ${COINBACK_BACKEND_IMAGE:?COINBACK_BACKEND_IMAGE is required}
     container_name: sourcepoint_coinback_api
     restart: unless-stopped
-    env_file:
-      - path: ${COINBACK_ENV_FILE:?COINBACK_ENV_FILE is required}
-        required: true
-    environment: *backend-env
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--proxy-headers"]
+    env_file: *newrelic-env-files
+    environment:
+      <<: [*backend-env, *newrelic-environment]
+      NEW_RELIC_APP_NAME: Coinback-API
+    command: ["newrelic-admin","run-program","uvicorn","app.main:app","--host","0.0.0.0","--port","8000","--workers","2","--proxy-headers"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=4)"]
       interval: 10s
@@ -57,11 +69,11 @@ services:
     image: ${COINBACK_BACKEND_IMAGE:?COINBACK_BACKEND_IMAGE is required}
     container_name: sourcepoint_coinback_scanner
     restart: unless-stopped
-    env_file:
-      - path: ${COINBACK_ENV_FILE:?COINBACK_ENV_FILE is required}
-        required: true
-    environment: *backend-env
-    command: ["python", "-m", "app.scheduler"]
+    env_file: *newrelic-env-files
+    environment:
+      <<: [*backend-env, *newrelic-environment]
+      NEW_RELIC_APP_NAME: Coinback-Scanner
+    command: ["newrelic-admin","run-program","python","-m","app.scheduler"]
     healthcheck:
       test: ["CMD", "python", "-c", "import pathlib,sys; sys.exit(0 if b'app.scheduler' in pathlib.Path('/proc/1/cmdline').read_bytes() else 1)"]
       interval: 10s
