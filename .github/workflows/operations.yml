@@ -32,6 +32,16 @@ jobs:
       SERVICE_ACTION: ${{ inputs.action }}
       COINBACK_ENV_FILE: /Users/gaurav/Developer/SourcePoint_CoinBack/.env.production
     steps:
+      - name: Respect planned maintenance
+        if: inputs.action != 'status'
+        shell: bash
+        run: |
+          if [[ -e "$HOME/.config/sourcepoint/operations/maintenance/coinback.json" ||
+                -e "$HOME/.config/sourcepoint/operations/maintenance/docker.json" ]]; then
+            echo "::error::CoinBack is in planned maintenance. Start it from the Operations Console before changing this workload."
+            exit 1
+          fi
+
       - name: Check out operations configuration
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Prepare isolated Docker configuration
